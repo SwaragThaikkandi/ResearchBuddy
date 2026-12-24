@@ -177,7 +177,7 @@
       right here. Only bibliographic facts + your own ratings; no third-party
       text is reproduced.</p>
     <div class="form row">
-      <label><input type="checkbox" id="r-llm"> use local LLM for theme synthesis</label>
+      <label><input type="checkbox" id="r-llm"> let the local LLM write each theme (several minutes)</label>
       <button id="r-run" class="primary">Build review</button>
       <button id="r-map-run">Draw thought map</button>
       <span id="r-status"></span>
@@ -346,8 +346,9 @@
         <span class="res-meta">HyDE · query expansion · reranking · synthesis</span></h3>
       <div id="sv-llm-info" class="res-meta"></div>
       <p class="note">Runs outside Docker: <code>ollama serve</code> then
-        <code>ollama pull phi3.5</code>. Search works without it — quality is
-        just reduced.</p>
+        <code>ollama pull qwen3.5:4b</code> (3.3 GB, fits a 6 GB laptop GPU).
+        To use another model, set <code>RESEARCHBUDDY_LLM_MODEL</code> before
+        starting. Search works without it — quality is just reduced.</p>
     </div>
     <div class="card">
       <h3><i id="sv-core-dot" class="dot"></i> CORE API key

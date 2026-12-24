@@ -403,7 +403,7 @@ def search_session(graph: HierarchicalResearchGraph, plot: bool = True):
     print()
     if query and cfg.LLM_ENABLED and not _check_llm_available():
         print_warn("LLM is enabled but unreachable -- searching without HyDE/expansion.")
-        print_info("Start Ollama for better results: ollama serve\n")
+        print_info("Menu option 9 shows how to set it up.\n")
     llm_note = " with LLM enhancements" if query and _check_llm_available() else ""
     print_info(f"Searching{llm_note} ...  (may take 20-40 s)\n")
     candidates, hyde_embedding = find_candidates(
@@ -955,16 +955,17 @@ def _show_llm_status_banner():
             print_warn(f"  LLM: UNAVAILABLE -- {st.error}")
             print_warn("  Degraded mode: HyDE, query expansion, LLM reranking, and")
             print_warn("  argumentation are all disabled. Search quality is reduced.")
-            print_info("  To fix: ollama serve && ollama pull " + cfg.LLM_MODEL)
+            print_info("  To fix: start Ollama, then run: ollama pull " + cfg.LLM_MODEL)
     except Exception as e:
         _LLM_AVAILABLE = False
         print_warn(f"  LLM: UNAVAILABLE -- {e}")
         print_warn("  Running in degraded mode (no HyDE/expansion/reranking).")
-        print_info("  To fix: ollama serve && ollama pull " + cfg.LLM_MODEL)
+        print_info("  To fix: start Ollama, then run: ollama pull " + cfg.LLM_MODEL)
 
 
 def show_llm_status():
     """Detailed LLM status display (menu option 9)."""
+    global _LLM_AVAILABLE
     print_header("LLM Status & Setup")
 
     if not cfg.LLM_ENABLED:
@@ -974,7 +975,9 @@ def show_llm_status():
     try:
         from researchbuddy.core.llm import get_llm, detect_gpu
         client = get_llm()
-        st = client.status()
+        # Probe again, so a model pulled since startup is picked up here.
+        st = client.status(recheck=True)
+        _LLM_AVAILABLE = st.available
 
         # GPU info
         gpu = detect_gpu()
@@ -1011,9 +1014,9 @@ def show_llm_status():
             print_info(f"    3. Pull model:     ollama pull {cfg.LLM_MODEL}")
             print()
             print_info("  Recommended models by GPU VRAM:")
-            print_info("    4 GB  (RTX 2050/3050):  ollama pull phi3.5")
-            print_info("    8 GB  (RTX 3050/3060):  ollama pull mistral")
-            print_info("   16 GB+ (RTX 3090/4090):  ollama pull llama3.1")
+            for vram, model, size in cfg.LLM_MODEL_GUIDE:
+                print_info(f"    {vram:<17} ollama pull {model}  ({size})")
+            print_info("  Then start with --llm-model NAME if it is not the default.")
     except Exception as e:
         print_warn(f"  Error checking LLM status: {e}")
 
@@ -1629,15 +1632,16 @@ def review_pack_session(graph: HierarchicalResearchGraph) -> None:
     )
     use_llm = _check_llm_available()
     if use_llm:
-        print_info("Local LLM detected — themes get original synthesis "
-                   "paragraphs (slower).")
+        print_info("Local LLM detected — it can plan, write, check and revise "
+                   "each theme.\nAllow about a minute per theme.")
         if ask("Use LLM for theme synthesis? (y/n)", "y").lower() != "y":
             use_llm = False
 
     if ask("Export now? (y/n)", "y").lower() != "y":
         return
     print_info("Building pack ...")
-    pack = export_review_pack(graph, use_llm=use_llm)
+    pack = export_review_pack(graph, use_llm=use_llm,
+                              progress=lambda text, _: print_info(text))
     print_success(f"Review pack written to: {pack}")
     for f in sorted(pack.iterdir()):
         print_info(f"  - {f.name}")

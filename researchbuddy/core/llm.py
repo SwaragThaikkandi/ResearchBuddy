@@ -22,14 +22,21 @@ Fallback:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import requests
 from dataclasses import dataclass
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from researchbuddy.core.graph_model import HierarchicalResearchGraph, PaperMeta
+
+logger = logging.getLogger(__name__)
+
+# Seconds to wait for one answer. The first request also loads the model from
+# disk, which took 117 s on a laptop (Qwen 3.5 4B, RTX 3050).
+REQUEST_TIMEOUT = 300
 
 
 # â”€â”€ Status dataclass â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -256,6 +263,35 @@ def build_paper_context(
     return "\n".join(lines)
 
 
+# -- Model output clean-up ----------------------------------------------------
+
+def strip_thinking(text: str) -> str:
+    """
+    Drop a reasoning model's ``<think>`` block and return only the answer.
+
+    An unclosed block means the token budget ran out mid-thought, so there is
+    no answer and the result is empty.
+    """
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1]
+    return text.split("<think>", 1)[0].strip()
+
+
+def parse_json(text: str) -> Any:
+    """Parse JSON, tolerating prose or code fences around it.  None if absent."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"[\[{]", text):
+        try:
+            return decoder.raw_decode(text, m.start())[0]
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
 # â”€â”€ Ollama client â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class OllamaClient:
@@ -268,61 +304,144 @@ class OllamaClient:
     def __init__(self, base_url: str, model: str):
         self._base = base_url.rstrip("/")
         self._model = model
+        self._tag = model              # exact installed tag, set by the health check
+        self._can_think = False        # model has a thinking mode (Qwen 3+)
         self._status: Optional[LLMStatus] = None
 
-    # â”€â”€ Health check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # -- Health check ---------------------------------------------------------
+
+    def _resolve_tag(self, installed: list[str]) -> Optional[str]:
+        """
+        Map the configured name onto an installed tag.
+
+        A bare family name ("qwen3.5") may match any installed size, but an
+        explicit size must match exactly: Ollama answers 404 for a tag it does
+        not have, however similar the name.
+        """
+        by_name = {m.lower(): m for m in installed}
+        want = self._model.lower()
+        for name in (want, f"{want}:latest"):
+            if name in by_name:
+                return by_name[name]
+        if ":" not in want:
+            return next((m for low, m in by_name.items()
+                         if low.split(":")[0] == want), None)
+        return None
+
+    def _unavailable(self, error: str) -> LLMStatus:
+        return LLMStatus(available=False, model_name=self._model, error=error)
 
     def _check_health(self) -> LLMStatus:
-        gpu = detect_gpu()
         try:
             r = requests.get(f"{self._base}/api/tags", timeout=5)
             r.raise_for_status()
             models = [m.get("name", "") for m in r.json().get("models", [])]
-            # Fuzzy match: "phi3.5" matches "phi3.5:latest"
-            found = any(
-                self._model in m or m.startswith(self._model)
-                for m in models
-            )
-            if found:
-                return LLMStatus(
-                    available=True,
-                    model_name=self._model,
-                    gpu_name=gpu.get("name"),
-                    gpu_vram_mb=gpu.get("vram_mb"),
-                )
-            else:
+            tag = self._resolve_tag(models)
+            if tag is None:
                 avail = ", ".join(models[:5]) if models else "(none)"
-                return LLMStatus(
-                    available=False,
-                    model_name=self._model,
-                    error=(
-                        f"Model '{self._model}' not found. "
-                        f"Run: ollama pull {self._model}\n"
-                        f"  Available models: {avail}"
-                    ),
+                return self._unavailable(
+                    f"Model '{self._model}' not found. "
+                    f"Run: ollama pull {self._model}\n"
+                    f"  Available models: {avail}"
                 )
-        except requests.ConnectionError:
-            return LLMStatus(
-                available=False,
-                model_name=self._model,
-                error="Ollama not running. Start with: ollama serve",
-            )
-        except Exception as e:
-            return LLMStatus(
-                available=False,
-                model_name=self._model,
-                error=f"Ollama check failed: {e}",
-            )
 
-    def status(self) -> LLMStatus:
-        if self._status is None:
+            # /api/tags only reads the catalogue, which still lists a model
+            # whose weights were deleted. /api/show has to open the weights.
+            r = requests.post(f"{self._base}/api/show",
+                              json={"model": tag}, timeout=10)
+            if r.status_code >= 400:
+                return self._unavailable(
+                    f"Model '{tag}' is listed but its files are missing or "
+                    f"damaged. Run: ollama pull {tag}"
+                )
+            info = r.json()
+            # Ollama "cloud" models look local but send every prompt to
+            # Ollama's servers. ResearchBuddy keeps your work on this machine.
+            if tag.lower().endswith("cloud") or info.get("remote_host"):
+                return self._unavailable(
+                    f"Model '{tag}' runs on Ollama's servers, not on this "
+                    "computer. Choose a local model, e.g. qwen3.5:4b"
+                )
+            self._tag = tag
+            self._can_think = "thinking" in (info.get("capabilities") or [])
+        except requests.ConnectionError:
+            return self._unavailable(
+                "Ollama not running. Start with: ollama serve")
+        except Exception as e:
+            return self._unavailable(f"Ollama check failed: {e}")
+
+        gpu = detect_gpu()
+        return LLMStatus(
+            available=True,
+            model_name=tag,
+            gpu_name=gpu.get("name"),
+            gpu_vram_mb=gpu.get("vram_mb"),
+        )
+
+    def status(self, recheck: bool = False) -> LLMStatus:
+        """Cached status. ``recheck`` probes again if the last check failed."""
+        if self._status is None or (recheck and not self._status.available):
             self._status = self._check_health()
         return self._status
 
     def is_available(self) -> bool:
         return self.status().available
 
-    # â”€â”€ Text generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # -- Text generation ------------------------------------------------------
+
+    def _request(self, prompt: str, system: str, temperature: float,
+                 max_tokens: int, stop: Optional[list[str]] = None,
+                 fmt: Union[str, dict, None] = None) -> Optional[str]:
+        """POST /api/generate.  Returns the answer text, or None on failure."""
+        if not self.is_available():
+            return None
+
+        payload: dict = {
+            "model": self._tag,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens,
+            },
+        }
+        if system:
+            payload["system"] = system
+        if stop:
+            payload["options"]["stop"] = stop
+        if fmt:
+            payload["format"] = fmt
+        if self._can_think:
+            # Thinking tokens count against num_predict, so with our short
+            # budgets the model would run out before it starts answering.
+            payload["think"] = False
+
+        for attempt in range(3):
+            try:
+                r = requests.post(f"{self._base}/api/generate",
+                                  json=payload, timeout=REQUEST_TIMEOUT)
+                if 400 <= r.status_code < 500:
+                    # Our request is wrong; repeating it cannot help.
+                    logger.warning("[LLM] %s rejected the request (HTTP %s): %s",
+                                   self._tag, r.status_code, r.text[:200])
+                    return None
+                r.raise_for_status()
+                text = strip_thinking(r.json().get("response") or "")
+                if text:
+                    return text
+                logger.debug("[LLM] %s returned an empty answer", self._tag)
+            except requests.Timeout:
+                logger.warning("[LLM] %s gave no answer within %d s -- a "
+                               "smaller model may suit this machine better",
+                               self._tag, REQUEST_TIMEOUT)
+                return None
+            except Exception as e:
+                logger.debug("[LLM] attempt %d failed: %s", attempt + 1, e)
+            if attempt < 2:
+                time.sleep(1)
+        logger.warning("[LLM] %s gave no usable answer after 3 attempts",
+                       self._tag)
+        return None
 
     def generate(
         self,
@@ -335,43 +454,11 @@ class OllamaClient:
         """
         Generate text via Ollama.  Returns None on any failure.
 
-        Timeout is generous (120s) because small GPUs can be slow.
-        Retries up to 2 times on transient errors.
+        Retries up to 2 times on transient errors, but not after a timeout.
         """
-        if not self.is_available():
-            return None
+        return self._request(prompt, system, temperature, max_tokens, stop=stop)
 
-        payload: dict = {
-            "model": self._model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens,
-            },
-        }
-        if system:
-            payload["system"] = system
-        if stop:
-            payload["options"]["stop"] = stop
-
-        for attempt in range(3):
-            try:
-                r = requests.post(
-                    f"{self._base}/api/generate",
-                    json=payload,
-                    timeout=120,
-                )
-                r.raise_for_status()
-                text = r.json().get("response", "").strip()
-                if text:
-                    return text
-            except Exception:
-                if attempt < 2:
-                    time.sleep(1)
-        return None
-
-    # â”€â”€ JSON generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # -- JSON generation ------------------------------------------------------
 
     def generate_json(
         self,
@@ -379,42 +466,48 @@ class OllamaClient:
         system: str = "",
         temperature: float = 0.3,
         max_tokens: int = 512,
-    ) -> Optional[dict]:
-        """Generate and parse JSON.  Returns None on parse failure."""
-        if not self.is_available():
-            return None
+        schema: Optional[dict] = None,
+    ) -> Any:
+        """
+        Generate and parse JSON.  Returns None on failure.
 
-        payload: dict = {
-            "model": self._model,
-            "prompt": prompt,
-            "stream": False,
-            "format": "json",
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens,
-            },
+        ``schema`` (a JSON Schema) makes Ollama constrain decoding to that
+        shape; without it any JSON value may come back.
+        """
+        text = self._request(prompt, system, temperature, max_tokens,
+                             fmt=schema or "json")
+        return parse_json(text) if text else None
+
+    def generate_list(
+        self,
+        prompt: str,
+        key: str,
+        item_type: str,
+        system: str = "",
+        temperature: float = 0.3,
+        max_tokens: int = 256,
+    ) -> Optional[list]:
+        """
+        Generate a JSON list, sent by the model as ``{key: [...]}``.
+
+        The object wrapper matters: in JSON mode models return an object even
+        when asked for a bare array. A bare array is accepted too.
+        """
+        schema = {
+            "type": "object",
+            "properties": {key: {"type": "array",
+                                 "items": {"type": item_type}}},
+            "required": [key],
         }
-        if system:
-            payload["system"] = system
-
-        for attempt in range(3):
-            try:
-                r = requests.post(
-                    f"{self._base}/api/generate",
-                    json=payload,
-                    timeout=120,
-                )
-                r.raise_for_status()
-                text = r.json().get("response", "").strip()
-                if text:
-                    return json.loads(text)
-            except (json.JSONDecodeError, Exception):
-                if attempt < 2:
-                    time.sleep(1)
-        return None
+        result = self.generate_json(prompt, system=system,
+                                    temperature=temperature,
+                                    max_tokens=max_tokens, schema=schema)
+        if isinstance(result, dict):
+            result = result.get(key)
+        return result if isinstance(result, list) else None
 
 
-# â”€â”€ Singleton accessor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- Singleton accessor -------------------------------------------------------
 
 _client: Optional[OllamaClient] = None
 

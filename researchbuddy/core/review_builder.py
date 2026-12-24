@@ -8,28 +8,33 @@ One call produces a "review pack":
     synthesis_matrix.csv  paper x attribute matrix (theme, rating, methods...)
     review_scaffold.md    themed review skeleton with citation keys
     prisma_flow.md        PRISMA-2020 flow counts from the audit trail
+    review_worklog.json   the sentences the LLM got wrong, and what was done
 
 Everything exported is either bibliographic fact (citations are not
 copyrightable), the user's own ratings/decisions, or NEW text synthesised
-by the local LLM from titles and metadata. Third-party abstracts and full
+by the local LLM. The LLM reads abstracts, but sentences that repeat one word
+for word are deleted (see review_agents), so third-party abstracts and full
 texts are never copied into the exports — papers are referenced via DOI.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import re
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+import numpy as np
+from scipy.cluster.hierarchy import fcluster, linkage
 
 from researchbuddy.config import (
     REVIEW_EXPORT_DIR, REVIEW_MIN_RATING_INCLUDE, LLM_ENABLED,
-    LLM_TEMPERATURE_LOW,
 )
 from researchbuddy.core.graph_model import HierarchicalResearchGraph, PaperMeta
-from researchbuddy.core import audit
+from researchbuddy.core import audit, review_agents
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +167,31 @@ def export_ris(graph: HierarchicalResearchGraph, path: Path,
     return len(papers)
 
 
-# ── Themes (level-1 clusters) ─────────────────────────────────────────────────
+# ── Themes ────────────────────────────────────────────────────────────────────
+
+def _group_by_topic(papers: list[PaperMeta]) -> dict[str, list[PaperMeta]]:
+    """
+    Ward clustering of the paper embeddings into about sqrt(n) groups.
+
+    The graph's own niches are too fine for a review: they can be close to one
+    paper each (83 niches for 86 papers in a real library), which leaves nothing
+    to synthesise.
+    """
+    with_emb = [m for m in papers if m.embedding is not None]
+    groups: dict[str, list[PaperMeta]] = {}
+    if len(with_emb) >= 2:
+        tree = linkage(np.stack([m.embedding for m in with_emb]), method="ward")
+        k = round(len(with_emb) ** 0.5)
+        for m, label in zip(with_emb, fcluster(tree, k, criterion="maxclust")):
+            groups.setdefault(f"T{label}", []).append(m)
+    elif with_emb:
+        groups["T1"] = with_emb
+    without = [m for m in papers if m.embedding is None]
+    if without:
+        groups["unclustered"] = without
+    return groups
+
+
 
 def _theme_label(graph: HierarchicalResearchGraph,
                  paper_ids: list[str], max_words: int = 4) -> str:
@@ -194,16 +223,11 @@ def _theme_label(graph: HierarchicalResearchGraph,
 def themes(graph: HierarchicalResearchGraph,
            papers: Optional[list[PaperMeta]] = None) -> list[dict]:
     """
-    Group review papers by their level-1 (niche) cluster.
-    Papers outside any niche land in an 'Unclustered' bucket.
+    Group review papers by topic, largest theme first.
+    Papers without an embedding land in an 'Unclustered' bucket.
     """
     papers = papers if papers is not None else review_papers(graph)
-    by_id = {m.paper_id: m for m in papers}
-    p2n = graph.paper_to_niche()
-
-    groups: dict[str, list[PaperMeta]] = {}
-    for pid, m in by_id.items():
-        groups.setdefault(p2n.get(pid, "unclustered"), []).append(m)
+    groups = _group_by_topic(papers)
 
     out = []
     for nid, members in sorted(groups.items(),
@@ -261,8 +285,10 @@ def export_synthesis_matrix(graph: HierarchicalResearchGraph, path: Path,
 
 # ── LLM theme synthesis (optional, fully original text) ──────────────────────
 
-def _llm_theme_synthesis(theme: dict, keys: dict[str, str]) -> Optional[str]:
-    """Ask the local LLM for an original mini-synthesis of one theme."""
+def _write_theme(theme: dict, keys: dict[str, str],
+                 graph: HierarchicalResearchGraph,
+                 ) -> Optional[review_agents.ThemeDraft]:
+    """Have the local LLM write one theme.  None when it cannot."""
     if not LLM_ENABLED:
         return None
     try:
@@ -270,31 +296,24 @@ def _llm_theme_synthesis(theme: dict, keys: dict[str, str]) -> Optional[str]:
         client = get_llm()
         if not client.is_available():
             return None
-    except Exception:
+        return review_agents.write_theme(client, theme, keys, graph)
+    except Exception as e:
+        # One failed theme must not cost the user the rest of the pack.
+        logger.warning("Could not write theme '%s': %s", theme["label"], e)
         return None
-
-    items = []
-    for m in theme["papers"][:12]:
-        rating = f", user-rated {m.user_rating:.0f}/10" if m.user_rating else ""
-        items.append(f"- [{keys[m.paper_id]}] {m.title} "
-                     f"({m.year or 'n.d.'}{rating})")
-    prompt = (
-        "You are helping draft a literature review. Below are papers in one "
-        f"research theme ('{theme['label']}'). Write 3-4 original sentences "
-        "synthesising what this body of work covers and how it developed over "
-        "time. Cite papers inline using their bracketed keys. Do NOT quote or "
-        "reproduce any text from the papers; write entirely in your own words.\n\n"
-        + "\n".join(items)
-    )
-    return client.generate(prompt, temperature=LLM_TEMPERATURE_LOW,
-                           max_tokens=220)
 
 
 # ── Review scaffold (Markdown) ────────────────────────────────────────────────
 
 def export_review_scaffold(graph: HierarchicalResearchGraph, path: Path,
                            papers: Optional[list[PaperMeta]] = None,
-                           use_llm: bool = True) -> Path:
+                           use_llm: bool = True,
+                           progress: Optional[Callable] = None) -> Path:
+    """
+    Write the themed scaffold.  With ``use_llm``, also write
+    ``review_worklog.json`` beside it.  ``progress(text, fraction)`` is called
+    before each theme, because a small model needs a while for each one.
+    """
     papers = papers if papers is not None else review_papers(graph)
     keys = assign_keys(papers)
     ths = themes(graph, papers)
@@ -308,8 +327,10 @@ def export_review_scaffold(graph: HierarchicalResearchGraph, path: Path,
     L.append("")
     L.append("> Citation keys match `review.bib` / `review.ris` in this pack. "
              "Papers are referenced by DOI; no third-party text is reproduced "
-             "here. Synthesis paragraphs (when present) were generated locally "
-             "and must be verified against the sources before use.")
+             "here. Synthesis paragraphs (when present) were generated locally. "
+             "Each sentence was checked against the abstracts it cites, partly "
+             "by the local model itself, which can miss mistakes: verify the "
+             "text against the sources before use.")
     L.append("")
 
     if counts["n_searches"] or counts["screened"]:
@@ -326,6 +347,7 @@ def export_review_scaffold(graph: HierarchicalResearchGraph, path: Path,
                  f"**{counts['fulltext_retrieved']}**")
         L.append("")
 
+    worklog: list[dict] = []
     for i, th in enumerate(ths, 1):
         yr = (f", {th['year_range'][0]}–{th['year_range'][1]}"
               if th["year_range"] else "")
@@ -333,9 +355,19 @@ def export_review_scaffold(graph: HierarchicalResearchGraph, path: Path,
                  f"({len(th['papers'])} papers{yr})")
         L.append("")
 
-        synthesis = _llm_theme_synthesis(th, keys) if use_llm else None
-        if synthesis:
-            L.append(synthesis.strip())
+        if use_llm and progress:
+            progress(f"Writing theme {i} of {len(ths)}: {th['label']}",
+                     (i - 1) / len(ths))
+        draft = _write_theme(th, keys, graph) if use_llm else None
+        if draft:
+            L.append(draft.text)
+            if draft.not_covered:
+                L.append("")
+                L.append(f"*{len(draft.not_covered)} of {len(th['papers'])} "
+                         "papers in this theme are not discussed above.*")
+            worklog.append({"theme": th["label"], "cited": draft.cited,
+                            "not_covered": draft.not_covered,
+                            "paragraphs": draft.log})
         else:
             L.append("*[Write 3-5 sentences synthesising this theme: what "
                      "question it addresses, how methods evolved, where "
@@ -370,6 +402,9 @@ def export_review_scaffold(graph: HierarchicalResearchGraph, path: Path,
              "generated synthesis text against the cited sources.*")
 
     Path(path).write_text("\n".join(L), encoding="utf-8")
+    if worklog:
+        Path(path).with_name("review_worklog.json").write_text(
+            json.dumps(worklog, indent=2, ensure_ascii=False), encoding="utf-8")
     return Path(path)
 
 
@@ -416,7 +451,8 @@ def export_prisma_markdown(path: Path) -> Path:
 
 def export_review_pack(graph: HierarchicalResearchGraph,
                        out_dir: Optional[Path] = None,
-                       use_llm: bool = True) -> Path:
+                       use_llm: bool = True,
+                       progress: Optional[Callable] = None) -> Path:
     """Write all review deliverables into a timestamped pack directory."""
     stamp = time.strftime("%Y%m%d_%H%M%S")
     pack = Path(out_dir) if out_dir else REVIEW_EXPORT_DIR / f"pack_{stamp}"
@@ -427,7 +463,7 @@ def export_review_pack(graph: HierarchicalResearchGraph,
     export_ris(graph, pack / "review.ris", papers)
     export_synthesis_matrix(graph, pack / "synthesis_matrix.csv", papers)
     export_review_scaffold(graph, pack / "review_scaffold.md", papers,
-                           use_llm=use_llm)
+                           use_llm=use_llm, progress=progress)
     export_prisma_markdown(pack / "prisma_flow.md")
 
     n_included = sum(1 for m in papers

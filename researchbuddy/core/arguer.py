@@ -1108,9 +1108,11 @@ def _validate_llm_output(text: str, papers: list["PaperMeta"]) -> bool:
     if not has_ref:
         return False
     # Reject LLM artifacts
-    bad = ["as an ai", "i cannot", "i don't have", "```", "##", "here is",
-           "here's a", "certainly!", "sure!", "of course!"]
-    if any(m in text.lower() for m in bad):
+    low = text.strip().lower()
+    if any(m in low for m in ["as an ai", "i cannot", "i don't have", "```", "##"]):
+        return False
+    # Chatty openers only count at the start: "there is" contains "here is".
+    if low.startswith(("here is", "here's a", "certainly!", "sure!", "of course!")):
         return False
     return True
 

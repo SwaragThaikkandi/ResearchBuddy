@@ -525,7 +525,8 @@ def create_app(graph: Optional[HierarchicalResearchGraph] = None,
                     "Building the review pack — themes, citation keys, "
                     "synthesis matrix, PRISMA flow…")
                 pack = export_review_pack(state.graph,
-                                          use_llm=bool(body.get("use_llm")))
+                                          use_llm=bool(body.get("use_llm")),
+                                          progress=state.set_progress)
             finally:
                 state.end_progress()
 
@@ -890,7 +891,9 @@ def create_app(graph: Optional[HierarchicalResearchGraph] = None,
         if cfg.LLM_ENABLED:
             try:
                 from researchbuddy.core.llm import get_llm
-                st = get_llm().status()
+                # recheck: notice a model pulled while the UI is open
+                st = get_llm().status(recheck=True)
+                llm_info["model"] = st.model_name
                 llm_info["available"] = bool(st.available)
                 if not st.available and st.error:
                     llm_info["error"] = str(st.error)[:120]
@@ -1089,12 +1092,13 @@ def create_app(graph: Optional[HierarchicalResearchGraph] = None,
         from researchbuddy.core.review_builder import themes as rb_themes
         with state.lock:
             ths = rb_themes(state.graph)
-            p2n = state.graph.paper_to_niche()
-            # inter-theme coupling: summed semantic edge weight across niches
+            theme_of = {m.paper_id: th["cluster_id"]
+                        for th in ths for m in th["papers"]}
+            # inter-theme coupling: summed semantic edge weight across themes
             coupling: dict[tuple, float] = {}
             try:
                 for u, v, d in state.graph.G_semantic.edges(data=True):
-                    nu, nv = p2n.get(u), p2n.get(v)
+                    nu, nv = theme_of.get(u), theme_of.get(v)
                     if nu and nv and nu != nv:
                         key = tuple(sorted((nu, nv)))
                         coupling[key] = (coupling.get(key, 0.0)

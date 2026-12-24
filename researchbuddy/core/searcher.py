@@ -722,17 +722,19 @@ def _expand_query(query: str, keywords: list[str]) -> list[str]:
             f"Generate exactly 3 alternative academic search queries that would "
             f"find relevant papers. Each query should be 3-8 words and cover a "
             f"different aspect or use different terminology.\n\n"
-            f"Output as a JSON array of 3 strings, e.g.:\n"
-            f'["query one", "query two", "query three"]'
+            f"Output as JSON, e.g.:\n"
+            f'{{"queries": ["query one", "query two", "query three"]}}'
         )
         temperature = 0.0 if DETERMINISTIC_MODE else 0.4
-        result = client.generate_json(
+        result = client.generate_list(
             prompt,
+            key="queries",
+            item_type="string",
             system="You generate academic search queries. Output valid JSON only.",
             temperature=temperature,
-            max_tokens=128,
+            max_tokens=256,
         )
-        if isinstance(result, list) and len(result) >= 1:
+        if result:
             expanded = [
                 q.strip() for q in result
                 if isinstance(q, str) and len(q.strip()) >= 5
@@ -822,20 +824,21 @@ def _llm_rerank(query: str, candidates: list[PaperMeta], top_n: int = 15) -> lis
         prompt = (
             f"Research question: \"{query}\"\n\n"
             f"Rank these papers by relevance to the research question. "
-            f"Return a JSON array of paper indices (0-based) from most to "
-            f"least relevant.\n\n"
+            f"List the paper indices (0-based) from most to least relevant.\n\n"
             + "\n".join(papers_desc)
-            + f"\n\nOutput ONLY a JSON array of integers, e.g. [3, 0, 5, 1, ...]"
+            + '\n\nOutput ONLY JSON, e.g. {"ranking": [3, 0, 5, 1]}'
         )
 
         temperature = 0.0 if DETERMINISTIC_MODE else 0.2
-        result = client.generate_json(
+        result = client.generate_list(
             prompt,
+            key="ranking",
+            item_type="integer",
             system="You are a research paper relevance ranker. Output valid JSON only.",
             temperature=temperature,
-            max_tokens=128,
+            max_tokens=256,
         )
-        if isinstance(result, list) and len(result) >= 3:
+        if result:
             ordered = _normalize_indices(result)
             if ordered:
                 _cache_save("rerank", cache_payload, ordered)

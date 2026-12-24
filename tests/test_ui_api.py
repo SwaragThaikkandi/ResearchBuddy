@@ -371,6 +371,18 @@ def test_review_map_shape(client, graph_with_papers, monkeypatch):
     assert isinstance(body["links"], list)
 
 
+def test_review_map_links_connect_the_themes_it_shows(client, graph_with_papers,
+                                                      monkeypatch):
+    import researchbuddy.core.graph_model as gm
+    monkeypatch.setattr(gm, "_get_cached_keybert", lambda: None)
+    graph_with_papers.rebuild_hierarchy()
+    body = client.get("/api/review_map").json()
+    ids = {t["id"] for t in body["themes"]}
+    assert len(ids) == 2                       # 5 papers -> about sqrt(5) themes
+    assert body["links"]
+    assert all({l["a"], l["b"]} <= ids for l in body["links"])
+
+
 def test_review_pack_returns_inline_content(client, graph_with_papers,
                                             monkeypatch, tmp_path):
     import researchbuddy.core.review_builder as rb

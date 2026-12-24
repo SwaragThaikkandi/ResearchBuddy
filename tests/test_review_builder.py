@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import csv
+import json
+import re
 
+import numpy as np
 import pytest
 
 import researchbuddy.core.graph_model as gm
@@ -73,6 +76,24 @@ def test_review_papers_filters(graph_with_papers):
     assert papers[2].paper_id in ids
 
 
+# ── Themes ─────────────────────────────────────────────────────────────────────
+
+def test_themes_group_papers_by_topic_not_one_by_one(graph_with_papers):
+    """Real libraries once gave 83 'themes' for 86 papers."""
+    rng = np.random.default_rng(0)
+    topics = rng.normal(size=(4, 32))
+    papers = []
+    for i in range(16):
+        v = topics[i % 4] + rng.normal(scale=0.05, size=32)
+        papers.append(PaperMeta(paper_id=f"p{i}", title=f"Paper {i}", abstract="",
+                                year=2000 + i, embedding=v / np.linalg.norm(v)))
+    papers.append(PaperMeta(paper_id="noemb", title="No embedding", abstract=""))
+    ths = rb.themes(graph_with_papers, papers)
+    found = {frozenset(m.paper_id for m in t["papers"]) for t in ths}
+    assert found == {frozenset(f"p{i}" for i in range(j, 16, 4)) for j in range(4)} \
+        | {frozenset({"noemb"})}
+
+
 # ── Exports ────────────────────────────────────────────────────────────────────
 
 def test_export_bibtex(graph_with_papers, tmp_path):
@@ -126,6 +147,53 @@ def test_export_scaffold_contains_themes_and_no_abstracts(
     for m in g.all_papers():
         if m.abstract:
             assert m.abstract not in text
+
+
+class _FakeLLM:
+    """Writes one valid sentence per paper it is shown."""
+
+    def is_available(self):
+        return True
+
+    def generate(self, prompt, **kw):
+        keys = re.findall(r"^\[([^\]]+)\]", prompt, flags=re.M)
+        return " ".join(f"This work matters [{k}]." for k in keys)
+
+    def generate_json(self, prompt, **kw):
+        return {"verdict": "supported"}
+
+
+def test_scaffold_with_llm_writes_text_worklog_and_progress(
+        graph_with_papers, tmp_path, monkeypatch):
+    from researchbuddy.core import llm
+    monkeypatch.setattr(rb, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "_client", _FakeLLM())
+    seen = []
+    out = tmp_path / "scaffold.md"
+    rb.export_review_scaffold(graph_with_papers, out,
+                              progress=lambda text, pct: seen.append(pct))
+    text = out.read_text(encoding="utf-8")
+    keys = rb.assign_keys(graph_with_papers.all_papers()).values()
+    assert all(f"This work matters [{k}]." in text for k in keys)
+    assert "[Write 3-5 sentences" not in text
+    log = json.loads((tmp_path / "review_worklog.json").read_text("utf-8"))
+    assert sorted(k for t in log for k in t["cited"]) == sorted(keys)
+    assert seen and seen[0] == 0 and max(seen) < 1
+
+
+def test_scaffold_survives_a_failing_llm(graph_with_papers, tmp_path, monkeypatch):
+    from researchbuddy.core import llm
+
+    class Broken(_FakeLLM):
+        def generate(self, prompt, **kw):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(rb, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "_client", Broken())
+    out = tmp_path / "scaffold.md"
+    rb.export_review_scaffold(graph_with_papers, out)
+    assert "[Write 3-5 sentences" in out.read_text(encoding="utf-8")
+    assert not (tmp_path / "review_worklog.json").exists()
 
 
 def test_export_prisma_markdown(tmp_path, monkeypatch):

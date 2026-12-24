@@ -242,8 +242,17 @@ CAUSAL_CONFIDENCE_THRESHOLD = 0.20   # min confidence to include edge in G_causa
 CAUSAL_TRANSITIVE_REDUCE    = False  # optional: remove redundant implied edges
 
 # ── Local LLM (Ollama) ───────────────────────────────────────────────────────
-LLM_OLLAMA_URL       = "http://localhost:11434"
-LLM_MODEL            = "phi3.5"          # Phi-3.5-mini (~2.5GB Q4) for 4GB VRAM
+# Not "localhost": Windows tries IPv6 first, which adds 2 s to every request.
+LLM_OLLAMA_URL       = "http://127.0.0.1:11434"
+# Qwen 3.5 4B is a 3.3 GB download and fits a 6 GB laptop GPU. Pick another size
+# with RESEARCHBUDDY_LLM_MODEL or --llm-model; LLM_MODEL_GUIDE lists the options.
+LLM_MODEL            = _os.getenv("RESEARCHBUDDY_LLM_MODEL", "").strip() or "qwen3.5:4b"
+LLM_MODEL_GUIDE      = [                # (GPU memory, model, download size)
+    ("4 GB or CPU only", "qwen3.5:2b",  "2.7 GB"),
+    ("6 GB",             "qwen3.5:4b",  "3.3 GB"),
+    ("8-16 GB",          "qwen3.5:9b",  "6.6 GB"),
+    ("24 GB+",           "qwen3.8:27b", "18 GB"),
+]
 LLM_TEMPERATURE      = 0.7              # creative tasks (argumentation)
 LLM_TEMPERATURE_LOW  = 0.3              # structured tasks (JSON, reranking)
 LLM_MAX_TOKENS       = 512              # max tokens per generation
